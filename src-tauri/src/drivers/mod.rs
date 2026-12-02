@@ -56,7 +56,7 @@ pub struct Sort {
     pub dir: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct PageOpts {
     #[serde(default)]
     pub filters: Vec<Filter>,

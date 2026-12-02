@@ -29,6 +29,10 @@ struct Session {
     driver: Driver,
     /// The SSH tunnel the driver talks through, kept open as long as the session.
     _tunnel: Option<drivers::ssh::Tunnel>,
+    /// The saved connection, to open it again when the server or the network drops it.
+    conn_id: String,
+    /// The schema picked in the sidebar, set again on a new connection.
+    schema: Option<String>,
 }
 
 struct AppState {
@@ -81,16 +85,9 @@ async fn db_connect(window: Window, state: State<'_, AppState>, id: String) -> R
     if conn.get("demo") == Some(&json!(true)) && !state.store.demo_file().exists() {
         state.store.reset_demo()?;
     }
-    let (mut driver, tunnel) = Driver::connect(&state.store.config(&conn)?, state.store.known_hosts()).await?;
-    // Every statement the driver sends goes to this window's query log, stamped with when it was sent.
-    let (app, label) = (window.app_handle().clone(), window.label().to_string());
-    driver.set_logger(Arc::new(move |sql: &str| {
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        let _ = app.emit_to(label.as_str(), "sql-log", json!({ "at": at, "sql": sql }));
-    }));
+    let (mut driver, tunnel) = open_driver(&state, &window, &conn).await?;
     let info = driver.info().await?;
-    state.cancels.lock().unwrap().insert(window.label().to_string(), driver.canceller());
-    state.sessions.lock().await.insert(window.label().to_string(), Arc::new(Mutex::new(Session { driver, _tunnel: tunnel })));
+    state.sessions.lock().await.insert(window.label().to_string(), Arc::new(Mutex::new(Session { driver, _tunnel: tunnel, conn_id: id, schema: None })));
     let name = conn.get("name").and_then(Value::as_str).unwrap_or("Trellis");
     let _ = window.set_title(&format!("{name} — Trellis"));
     replace_lights(&window);
@@ -109,40 +106,98 @@ async fn db_disconnect(window: Window, state: State<'_, AppState>) -> R<()> {
     Ok(())
 }
 
+/// Opens a saved connection's driver (and its SSH tunnel) for this window: its statements go to the window's query
+/// log, and the window's Stop button reaches it.
+async fn open_driver(state: &AppState, window: &Window, conn: &Value) -> R<(Driver, Option<drivers::ssh::Tunnel>)> {
+    let (mut driver, tunnel) = Driver::connect(&state.store.config(conn)?, state.store.known_hosts()).await?;
+    // Every statement the driver sends goes to this window's query log, stamped with when it was sent.
+    let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    driver.set_logger(Arc::new(move |sql: &str| {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let _ = app.emit_to(label.as_str(), "sql-log", json!({ "at": at, "sql": sql }));
+    }));
+    state.cancels.lock().unwrap().insert(window.label().to_string(), driver.canceller());
+    Ok((driver, tunnel))
+}
+
+/// Whether an error says the connection itself is gone (closed by the server, a sleeping laptop, a VPN that went
+/// down), rather than that the statement failed.
+fn dropped(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["connection closed", "error communicating with the server", "broken pipe", "connection reset", "connection was closed",
+     "server has gone away", "lost connection", "connection refused", "not connected", "os error 32", "os error 54", "os error 104"]
+        .iter()
+        .any(|m| e.contains(m))
+}
+
+type Op<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = R<T>> + Send + 'a>>;
+
+/// Runs `op` on the window's driver. When the connection has dropped, it opens the connection again (with its SSH
+/// tunnel and schema) and, if `again` (a read), runs `op` once more; a write is not repeated, as the server may have
+/// done it before the connection went, and the error says to run it again.
+async fn on_driver<T, F>(state: &AppState, window: &Window, again: bool, op: F) -> R<T>
+where
+    F: for<'a> Fn(&'a mut Driver) -> Op<'a, T>,
+{
+    let s = session(state, window).await?;
+    let mut s = s.lock().await;
+    let error = match op(&mut s.driver).await {
+        Err(e) if dropped(&e) => e,
+        other => return other,
+    };
+    let conn = state.store.get(&s.conn_id)?;
+    let (mut driver, tunnel) = open_driver(state, window, &conn).await.map_err(|e| format!("The connection dropped ({error}) and could not be opened again: {e}"))?;
+    if let Some(schema) = s.schema.clone() {
+        driver.set_schema(&schema).await?;
+    }
+    s.driver = driver;
+    s._tunnel = tunnel;
+    let _ = window.emit_to(window.label(), "reconnected", ());
+    if again {
+        op(&mut s.driver).await
+    } else {
+        Err(format!("The connection had dropped ({error}). It is open again, but the statement did not run again in case the server had done it already: check, then run it once more."))
+    }
+}
+
 /// The CREATE statement of a function or procedure from the sidebar.
 #[tauri::command]
 async fn db_function(window: Window, state: State<'_, AppState>, target: drivers::Func) -> R<String> {
-    session(&state, &window).await?.lock().await.driver.function_def(&target).await
+    on_driver(&state, &window, true, |d| { let t = target.clone(); Box::pin(async move { d.function_def(&t).await }) }).await
 }
 
 #[tauri::command]
 async fn db_objects(window: Window, state: State<'_, AppState>) -> R<drivers::Objects> {
-    session(&state, &window).await?.lock().await.driver.objects().await
+    on_driver(&state, &window, true, |d| Box::pin(d.objects())).await
 }
 
 #[tauri::command]
 async fn db_set_schema(window: Window, state: State<'_, AppState>, schema: String) -> R<()> {
-    session(&state, &window).await?.lock().await.driver.set_schema(&schema).await
+    on_driver(&state, &window, true, |d| { let s = schema.clone(); Box::pin(async move { d.set_schema(&s).await }) }).await?;
+    session(&state, &window).await?.lock().await.schema = Some(schema);
+    Ok(())
 }
 
 #[tauri::command]
 async fn db_all_columns(window: Window, state: State<'_, AppState>) -> R<std::collections::BTreeMap<String, Vec<String>>> {
-    session(&state, &window).await?.lock().await.driver.all_columns().await
+    on_driver(&state, &window, true, |d| Box::pin(d.all_columns())).await
 }
 
 #[tauri::command]
 async fn db_structure(window: Window, state: State<'_, AppState>, target: Ref) -> R<drivers::Structure> {
-    session(&state, &window).await?.lock().await.driver.structure(&target).await
+    on_driver(&state, &window, true, |d| { let t = target.clone(); Box::pin(async move { d.structure(&t).await }) }).await
 }
 
 #[tauri::command]
 async fn db_page(window: Window, state: State<'_, AppState>, target: Ref, opts: PageOpts) -> R<drivers::Page> {
-    session(&state, &window).await?.lock().await.driver.page(&target, &opts).await
+    on_driver(&state, &window, true, |d| { let (t, o) = (target.clone(), opts.clone()); Box::pin(async move { d.page(&t, &o).await }) }).await
 }
 
+/// A query that only reads runs again on a new connection; one that writes does not (see `on_driver`).
 #[tauri::command]
 async fn db_query(window: Window, state: State<'_, AppState>, sql: String) -> R<drivers::QueryResult> {
-    session(&state, &window).await?.lock().await.driver.query(&sql).await
+    let again = !drivers::common::is_write(&sql);
+    on_driver(&state, &window, again, |d| { let q = sql.clone(); Box::pin(async move { d.query(&q).await }) }).await
 }
 
 /// Stops the statement this window is running; its query then ends with the server's cancel error.
@@ -159,7 +214,8 @@ async fn db_preview(window: Window, state: State<'_, AppState>, changes: Changes
 
 #[tauri::command]
 async fn db_apply(window: Window, state: State<'_, AppState>, changes: Changes) -> R<Vec<drivers::Statement>> {
-    session(&state, &window).await?.lock().await.driver.apply(&changes).await
+    let changes = Arc::new(changes);
+    on_driver(&state, &window, false, |d| { let c = changes.clone(); Box::pin(async move { d.apply(&c).await }) }).await
 }
 
 #[tauri::command]
@@ -735,4 +791,22 @@ pub fn run() {
             tauri::RunEvent::Reopen { has_visible_windows: false, .. } => { let _ = create_welcome(app); }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dropped;
+
+    #[test]
+    fn dropped_connections_are_told_from_failed_statements() {
+        // tokio-postgres, mysql_async and the OS, as they word a connection that is gone.
+        for gone in ["connection closed", "error communicating with the server: Broken pipe (os error 32)", "Connection was closed",
+                     "Input/output error: Connection reset by peer (os error 54)", "MySQL server has gone away"] {
+            assert!(dropped(gone), "{gone}");
+        }
+        for failed in ["relation \"usrs\" does not exist", "syntax error at or near \"SELEC\"", "permission denied for table users",
+                       "canceling statement due to user request"] {
+            assert!(!dropped(failed), "{failed}");
+        }
+    }
 }

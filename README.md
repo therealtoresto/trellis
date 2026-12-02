@@ -42,6 +42,10 @@ Rust (Tauri 2) talks to the databases; the window is plain HTML, CSS and JavaScr
 - **Sidebar panes** — Items, saved Queries and the History of every query and commit, per connection. History is highlighted like the editor.
 - **Zoom** — `⌘+` and `⌘−` scale a whole workspace window (every one of them, remembered across launches), `⌘⇧0`
   returns to 100%.
+- **Dropped connections** — when the server or the network drops the connection (a sleeping laptop, a VPN that went
+  down, an idle timeout), Trellis opens it again, SSH tunnel and schema included, and repeats a read. A write is not
+  repeated, as the server may have done it already: Trellis says so, and you run it again. A transaction left open in
+  a query tab is lost with the old connection.
 - **Query log** (`⌘⇧L`, or the button at the right of the toolbar) — a pane under the workspace with every statement
   Trellis sends to the server, your queries and its own reads (pages, counts, structure) alike, each under the time it
   went out and highlighted. Drag its top edge to resize it; it remembers its height and whether it shows.

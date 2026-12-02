@@ -2236,6 +2236,11 @@ function toggleConsole() {
 
 function wireConsole() {
   api.onSqlLog(e => { if ($('#consoleLog .log-empty')) $('#consoleLog').innerHTML = ''; addLog(e); });
+  // The server or the network dropped the connection and Trellis opened it again (see on_driver in lib.rs).
+  if (api.onReconnected) api.onReconnected(() => {
+    toast(`The connection to ${S.conn ? S.conn.name : 'the server'} dropped and is open again`);
+    addLog({ at: Date.now(), sql: '-- the connection dropped and was opened again' });
+  });
   $('#consoleBtn').onclick = toggleConsole;
   $('#consoleClear').onclick = () => { LOG.entries = []; renderConsole(); };
   // Dragging the line above the log sets its height; the grid above keeps at least 160 pixels.
